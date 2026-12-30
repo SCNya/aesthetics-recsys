@@ -28,3 +28,6 @@ quota_state.json
 # OS / editor
 .DS_Store
 Thumbs.db
+
+# Experiment outputs (regenerable via plan_part1)
+runs/

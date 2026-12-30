@@ -56,15 +56,72 @@ RTX 5070 (sm_120), torch 2.16.0+cu132.
       (`dataset/`, `Seminar_*.ipynb`, assignment PDF excluded via
       `.gitignore`)
 
-## Next iteration (open)
+## plan_part1 work (in progress, val-only, STOP-GATE before test)
 
-- [ ] Investigate transformer-content weakness (Recall@10 0.005 vs TF-IDF
-      0.064) — hypotheses: mean profile over median 2 train views/user,
-      genre-heavy metadata, reviews appended unweighted
-- [ ] Tune iALS (Recall@10 0.116, below Popular 0.148) — alpha/reg/iters/factors
-- [ ] SASRec on `last_watch_dt`
-- [ ] CatBoost reranker over Popular / ItemKNN / iALS / Transformer
-- [ ] Aesthetic clusters from review embeddings + atlas, LLM zero-shot
+Second notebook `plan_part1.py` (same server 2718, id `nb-9gbqnbdfj6c54q2y`);
+framework in `src/` (`data`, `metrics`, `models`, `text`, `runlog`);
+cell sources in `tools/plan_cells/`, drivers `tools/run_existing_cells.py`,
+`tools/build_plan_cells.py`, session holder `tools/hold_session.py`.
+Playbook: `plan_part1.md` (committed). Tests: `tests/test_leakage.py` (5/5).
+
+- [x] Val window D1: train < 2021-08-08; val [2021-08-08, 2021-08-15);
+      test >= 2021-08-15 (identical to published baseline). Val: 300,977
+      positive views, 87,906 warm users; cold_val=154, cold_test=226 items.
+- [x] iALS fix D5: RHS confidence `c = 1 + alpha*f` (notebook had `alpha*f`,
+      first `src` draft had `1`); verified vs brute-force ALS in tests.
+      Adaptive edge-chunk in `_als_update` (avoid `(100k, f, f)` OOM at f>=128).
+      Note: `reg_scaled` flag is currently a no-op (dropped in rewrite).
+- [x] Popular D6: time-decayed (tau) / last-N-days variants.
+- [x] ItemKNN vectorized (block-wise top-k pruning, per-edge asym cosine).
+- [x] EASE^R added. Text units + hashed cache key D2/D9/D10 in `src/text.py`
+      (chunking of >128-token units pending — see below).
+- [x] exp_text done. encode_units splits units into max_len token chunks
+      (44,580 units → 202,317 chunks, chunk_rate 0.78, no truncation).
+      Strict informativeness filter confirmed a no-op (reviews median
+      2046 chars / 171 unique tokens); text variants Recall@10 0.012-0.017.
+- [x] exp_cold done. Cold-only (154 items, 6,462 users): CF models score
+      exactly 0 (0 cold items in any top-10); text_mean puts 2,794 cold
+      items in top-10 but Recall@10 = 0.0006 — content is the only path
+      to cold items, precision is near zero. Summary table generated.
+- [ ] Next phases: EASE lambda > 50000; iALS alpha=20 refinement;
+      SASRec; CatBoost reranker; aesthetic clusters/atlas.
+- STOP-GATE: test untouched (364,264 views, >= 2021-08-15). Human approval
+  needed before any test run.
+
+## Val results (K=10; `runs/val/*/metrics.json`)
+
+| Model | Recall@10 | MAP@10 | NDCG@10 | Coverage@10 | Novelty@10 |
+|---|---|---|---|---|---|
+| Popular decay tau=1 | 0.2049 | 0.0922 | 0.1329 | 0.002 | 0.068 |
+| ItemKNN n500 a0.5 | 0.1923 | 0.0891 | 0.1282 | 0.532 | 0.089 |
+| EASE^R lambda=50000 | 0.1905 | 0.0866 | 0.1254 | 0.153 | 0.070 |
+| EASE^R lambda=10000 | 0.1715 | 0.0707 | 0.1073 | 0.199 | 0.075 |
+| Popular all-time | 0.1708 | 0.0842 | 0.1175 | 0.002 | 0.064 |
+| iALS f64 a20 r0.1 i12 | 0.1206 | 0.0516 | 0.0781 | 0.079 | 0.081 |
+| iALS f64 a10 r0.1 i12 | 0.0945 | 0.0401 | 0.0620 | 0.059 | 0.082 |
+| iALS f64 a10 pct-conf | 0.0537 | 0.0212 | 0.0348 | 0.027 | 0.083 |
+
+Findings: D6 confirmed (decay tau=1 beats all-time by +0.034); EASE^R is
+monotone in lambda up to 50000 (try larger next); pct-confidence hurts iALS;
+ItemKNN val (0.192, n500) beats test (0.181, n100) — earlier 0.075 was a
+`R_train`-vs-`val_viewed` bug. Hubness skew: ItemKNN ~21-25, EASE ~12-15,
+Popular ~0.5, text ~10-20. Transformer content stays weak (0.017 best)
+vs TF-IDF 0.064 on test — next: diagnose (profile sparsity, chunk pooling).
+Text sum == mean and strict == none (both no-ops on this corpus).
+
+## Gotchas (verified, added)
+
+- Marimo kernel does not reload `src/` after import: `importlib.reload` in a
+  scratchpad execute, or restart the session kernel (kill its PID, reconnect
+  `tools/hold_session.py`). Server 2718 is the user's — never kill it.
+- Headless `marimo edit` has no session until a WS client connects
+  (`tools/hold_session.py` holds `/ws?session_id=...&file=...`).
+- Running one cell auto-runs stale dependents (whole cascade) — queue
+  drivers must tolerate this; heavy cascades exhaust RAM (16 GiB) and
+  OOM later cells. Keep cells' locals `_`-private and `del`/`= None` +
+  `gc.collect()` + `torch.cuda.empty_cache()` after heavy fits.
+- `run_existing_cells.py` status check: `run_cell` returns OK only when
+  the second execute prints `STATUS idle`.
 
 ## Results (K=10, test: 229,165 views, 92,532 warm users)
 
@@ -84,7 +141,7 @@ Demo user (id 3, 19 train views) got 0/5 top-5 hits for all models —
 
 ## Gotchas (verified)
 
-- Queue cells with a detached process (`queue_cells.py`, `Start-Process`);
+- Queue cells with a detached process (`run_existing_cells.py` / `Start-Process`);
   a `pair execute` client that times out while a cell is running
   interrupts that cell (`KeyboardInterrupt` → dependents `cancelled`).
 - `SentenceTransformer(..., local_files_only=True)` — model is cached;
