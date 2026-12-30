@@ -65,6 +65,8 @@ Python 3.15, `.venv`, RTX 5070 (sm_120), torch 2.16.0+cu132.
       (9.19.1) via `uv add --no-sync`; lock now has 113 packages
 - [x] Re-run itemknn, ials, tfidf, embeddings, transformer_content, hybrid,
       evaluation, demo — all 15 cells `idle`, no errors (see Results below)
+- [x] Pushed to public GitHub repo https://github.com/SCNya/aesthetics-recsys
+      (dataset/, Seminar_*.ipynb, assignment PDF excluded via `.gitignore`)
 - [x] `gc.collect()` + `= None` cleanups in itemknn/tfidf/embeddings/hybrid;
       `torch.cuda.empty_cache()` after encoding; `local_files_only=True`
       for SentenceTransformer; iALS on GPU (device=cuda)
