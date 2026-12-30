@@ -5,28 +5,27 @@ any context compaction: read this file.
 
 ## Current goal
 
-Build the transformer + NLP recommendation pipeline in `nlp_recsys.py`
-(marimo notebook, **only** via `marimo pair` / Code Mode — never edit the
-`.py` file directly while the notebook is running), on top of the finished
-dataset in `dataset/`. Reference baselines: `Seminar_2.ipynb` (Popular,
-ItemKNN, iALS, TF-IDF/content, ranking metrics) and the assignment PDF
-(stages 0–8, gates G1–G4).
+Transformer + NLP recommendation pipeline in `nlp_recsys.py` (marimo
+notebook, **only** via `marimo pair` / Code Mode — never edit the `.py`
+file directly while the notebook is running), on the finished dataset in
+`dataset/`.
 
-Notebook: id `nb-2zy72av4amckr914`, `http://127.0.0.1:2718`, already running.
-Python 3.15, `.venv`, RTX 5070 (sm_120), torch 2.16.0+cu132.
+Server: `http://127.0.0.1:2718` — current notebook id is not stable across
+sessions; check with `marimo pair list`. Python 3.15, `.venv`,
+RTX 5070 (sm_120), torch 2.16.0+cu132.
 
 ## Architecture decisions
 
-- **Splits.** Interactions: positive = `total_dur >= 300s` (Seminar 2);
-  last 7 days (`split_date = max(last_watch_dt) - 7d` = 2021-08-15) are the
-  test, warm users only. Reviews: only `split == train` from
+- **Splits.** Interactions: positive = `total_dur >= 300s`; last 7 days
+  (`split_date = max(last_watch_dt) - 7d` = 2021-08-15) are the test,
+  warm users only. Reviews: only `split == train` from
   `dataset/split_config.json` (date < 2021-08-06) — strictly before the
   interaction test window. `texts_sample.parquet` contains only train
   (verified: 120,616 rows, all train).
 - **ID models.** Popular, ItemKNN (cosine on binary train matrix, top-100
-  neighbours), iALS (Hu, Koren, Volinsky 2008) implemented in batched
-  torch ALS on GPU (factors=32, alpha=10, reg=0.1, iters=8) — no `implicit`
-  library (no cp315 wheel).
+  neighbours), iALS (Hu, Koren, Volinsky 2008) in batched torch ALS on GPU
+  (factors=32, alpha=10, reg=0.1, iters=8) — no `implicit` library
+  (no cp315 wheel).
 - **Content models.** Item text = title + genres + description + keywords
   (Kion `items.parquet`). Review text = up to 5 freshest `text_masked`
   train reviews per `kion_item_id` (title masking avoids leakage).
@@ -37,59 +36,35 @@ Python 3.15, `.venv`, RTX 5070 (sm_120), torch 2.16.0+cu132.
 - **Hybrid.** Rank-percentile fusion of iALS and transformer-content scores
   (`HYBRID_W_IALS = 0.5`).
 - **Metrics.** Recall@10, MAP@10, NDCG@10, Coverage@10, Novelty@10
-  (1/log2(1+train popularity)), averaged per user.
+  (1/log2(2 + train popularity)), averaged per user.
 - **Marimo rules.** One public name per cell; loop vars are `_`-private.
   `ctx.run_cell` only queues — cells execute after the `async with` block
   exits; poll statuses in a separate `pair execute` call. `CellError` has
-  `.kind` / `.msg`, no `.type`.
+  `.kind` / `.msg`, no `.type`. Cell API: `.output`, `.console_outputs`,
+  `.status`, `.errors`. Use `= None` + `gc.collect()` after heavy cells;
+  `torch.cuda.empty_cache()` after GPU work.
 
-## Checklist
+## Status
 
-- [x] GPU torch 2.16.0+cu132 installed and verified on RTX 5070
-- [x] ML deps installed (transformers 5.27.1, sentence-transformers 6.3.0,
-      pyarrow 27.0.0, pytest, datasets, pymorphy3); `faiss-cpu` skipped
-      (no cp315 wheel, max cp314)
-- [x] Modern uv setup: `pyproject.toml` + `uv.lock` (101 pkgs),
-      `scripts/requirements-ml.txt` via `uv export --locked`
-      (manual `--extra-index-url` line for cu132 added)
-- [x] Notebook cells created via Code Mode (15 cells, order: intro, setup,
-      load_data, split, metrics, popular, itemknn, ials, tfidf, embeddings,
-      transformer_content, hybrid, evaluation, demo, next_steps)
-- [x] `load_data`, `split`, `metrics`, `popular` run clean (idle)
-- [x] iALS training itself works (~0.5 s/iter on GPU)
-- [x] Fix `score_chunks_to_reco`: `np.asarray(viewed_csr > 0)` → `.toarray() > 0`
-- [x] Fix TF-IDF scoring: score items via `tfidf_item @ profiles.T`,
-      not vocab-space scores
-- [x] `IPython` missing in kernel → `sentence_transformers` import fails
-      (`transformers.Trainer` → `IPython.display`). Installed `ipython`
-      (9.19.1) via `uv add --no-sync`; lock now has 113 packages
-- [x] Re-run itemknn, ials, tfidf, embeddings, transformer_content, hybrid,
-      evaluation, demo — all 15 cells `idle`, no errors (see Results below)
-- [x] Pushed to public GitHub repo https://github.com/SCNya/aesthetics-recsys
-      (dataset/, Seminar_*.ipynb, assignment PDF excluded via `.gitignore`)
-- [x] `gc.collect()` + `= None` cleanups in itemknn/tfidf/embeddings/hybrid;
-      `torch.cuda.empty_cache()` after encoding; `local_files_only=True`
-      for SentenceTransformer; iALS on GPU (device=cuda)
+- [x] Environment: uv project (`pyproject.toml`, `uv.lock`, 113 packages),
+      torch cu132 on RTX 5070, `ipython` present (required by
+      `sentence_transformers` import chain)
+- [x] `nlp_recsys.py`: 15 cells (intro, setup, load_data, split, metrics,
+      popular, itemknn, ials, tfidf, embeddings, transformer_content,
+      hybrid, evaluation, demo, next_steps) — all run clean
+- [x] Public repo: https://github.com/SCNya/aesthetics-recsys
+      (`dataset/`, `Seminar_*.ipynb`, assignment PDF excluded via
+      `.gitignore`)
+
+## Next iteration (open)
+
 - [ ] Investigate transformer-content weakness (Recall@10 0.005 vs TF-IDF
       0.064) — hypotheses: mean profile over median 2 train views/user,
       genre-heavy metadata, reviews appended unweighted
-- [ ] iALS (0.116) loses to Popular (0.148) — tune alpha/reg/iters/factors
-- [ ] Next stages: SASRec, CatBoost reranker (Seminar 2 block 5),
-      aesthetic clusters / atlas, LLM zero-shot
-
-## Changed files
-
-- `pyproject.toml`, `uv.lock` — new (uv project, torch from cu132 index,
-  `package = false`)
-- `scripts/requirements-ml.txt` — generated by `uv export --locked`
-- `nlp_recsys.py` — rebuilt via marimo-pair Code Mode (15 cells)
-- `build_nb.py`, `run_nb.py`, `queue_cells.py` — pair drivers; keep
-  `queue_cells.py` (detached queue pattern), delete the rest?
-- `queue*.log` — detached run logs (safe to delete)
-- `pyproject.toml`, `uv.lock` — `ipython>=9.19.1` added (113 packages)
-- `.pi/PROGRESS.md` — this file
-- `dataset/derived/` — created by setup cell; embedding cache not yet written
-  (embeddings cell has not succeeded)
+- [ ] Tune iALS (Recall@10 0.116, below Popular 0.148) — alpha/reg/iters/factors
+- [ ] SASRec on `last_watch_dt`
+- [ ] CatBoost reranker over Popular / ItemKNN / iALS / Transformer
+- [ ] Aesthetic clusters from review embeddings + atlas, LLM zero-shot
 
 ## Results (K=10, test: 229,165 views, 92,532 warm users)
 
@@ -103,39 +78,19 @@ Python 3.15, `.venv`, RTX 5070 (sm_120), torch 2.16.0+cu132.
 | Transformer (MiniLM-L12) | 0.0050 | 0.0022 | 0.0034 | 0.718 | 0.372 |
 
 Notes: every model builds 925,320 recommendation rows (92,532 × 10).
-Embedding cache written to `dataset/derived/item_embeddings__*.npy`
-(15,963 × 384). Demo user (id 3, 19 train views) got 0/5 top-5 hits
-for all models — 7-day test window, most users have 1 test view.
+Embedding cache: `dataset/derived/item_embeddings__*.npy` (15,963 × 384).
+Demo user (id 3, 19 train views) got 0/5 top-5 hits for all models —
+7-day test window, most users have 1 test view.
 
-## Pair execution lessons (hard-won)
+## Gotchas (verified)
 
-- `ctx.run_cell` only queues; cells run after the `async with` block
-  exits. Queue via a detached `Start-Process` (see `queue_cells.py`);
-  poll statuses only after enough sleep. Any `pair execute` client that
-  times out while a cell is running interrupts that cell
-  (`KeyboardInterrupt` → dependents `cancelled`).
-- Marimo server restarts get a new notebook id (check `marimo pair list`).
-- `CellError` has `.kind`/`.msg`, no `.type`. Cell API: `.output`,
-  `.console_outputs`, `.status`, `.errors`.
+- Queue cells with a detached process (`queue_cells.py`, `Start-Process`);
+  a `pair execute` client that times out while a cell is running
+  interrupts that cell (`KeyboardInterrupt` → dependents `cancelled`).
+- `SentenceTransformer(..., local_files_only=True)` — model is cached;
+  avoid the online check.
 - scipy: sparse `@` dense ndarray returns ndarray (no `.toarray()`);
   `np.asarray(sparse > 0)` is a 0-d object array — use `.toarray() > 0`.
-- `evaluate_recos` was rewritten vectorized (groupby/cumsum) after the
-  per-user Python loop made evaluation take minutes and get interrupted.
-
-## Unresolved problems
-
-- `score_chunks_to_reco` sparse→dense bug (above).
-- TF-IDF vocab-vs-item scoring bug (above).
-- `IPython` missing (above). Note: a CLI smoke test of
-  `SentenceTransformer` succeeded earlier, but the marimo kernel fails on
-  import — verify which interpreter the kernel uses after installing.
-- `run_nb.py` polling inside one `async with` block hangs (queue-only
-  semantics). Use queue-then-poll-separately pattern instead.
-- `uv sync` initially failed on hatchling (no package) — fixed with
-  `[tool.uv] package = false`.
-- Marimo server dies/restarts occasionally (new id each time); the
-  notebook file itself persists, kernel state does not.
-- HF downloads are flaky (retries); model is cached locally now.
+- `evaluate_recos` is vectorized (groupby/cumsum), no per-user Python loop.
+- `uv sync` needs `[tool.uv] package = false`; HF downloads are flaky.
 - Disk: ~55 GB free on C:; `dataset/kinopoisk` alone is 6.8 GB.
-- `Seminar_2.ipynb` uses MovieLens/RecTools/CatBoost downloads — not used;
-  baselines were re-implemented on Kion without RecTools.
