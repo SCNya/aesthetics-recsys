@@ -1,0 +1,37 @@
+[project]
+name = "aesthetics-recsys"
+version = "0.1.0"
+description = "Aesthetics recommendation system: Kion interactions + Kinopoisk/critic reviews (stages 0-8)"
+requires-python = ">=3.15"
+dependencies = [
+    "accelerate",
+    "datasets",
+    "ipython>=9.19.1",
+    "marimo",
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "pymorphy3",
+    "pytest",
+    "pyyaml",
+    "scikit-learn",
+    "sentence-transformers",
+    "torch",
+    "tqdm",
+    "transformers",
+]
+
+# CUDA wheels (RTX 5070, sm_120) come from the PyTorch index, everything
+# else from PyPI. Local CUDA Toolkit 13.4 / driver is only needed for
+# building CUDA extensions, not for these wheels.
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+
+# Scripts / notebooks project, not a distributable package.
+[tool.uv]
+package = false

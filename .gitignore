@@ -1,0 +1,30 @@
+# Data — never commit (large, external sources)
+dataset/
+**/dataset/
+
+# Course material / assignment
+Seminar_*.ipynb
+*.pdf
+
+# Python / venv
+.venv/
+__pycache__/
+*.pyc
+pyvenv.cfg
+*.egg-info/
+
+# marimo / runtime junk
+__marimo__/
+*.log
+queue*.log
+queue*.err.log
+marimo_server*.log
+
+# Local logs / state
+api_log.jsonl
+quota_log.jsonl
+quota_state.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
