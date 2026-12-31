@@ -5,10 +5,16 @@ any context compaction: read this file.
 
 ## Current goal
 
-Transformer + NLP recommendation pipeline in `nlp_recsys.py` (marimo
-notebook, **only** via `marimo pair` / Code Mode — never edit the `.py`
-file directly while the notebook is running), on the finished dataset in
-`dataset/`.
+Transformer + NLP recommendation pipeline (marimo notebooks, **only** via
+`marimo pair` / Code Mode — never edit the `.py` file directly while the
+notebook is running), on the finished dataset in `dataset/`.
+
+**Active: `plan_part2.py`** (instruction: `plan_part2.md`, phases A2–G2).
+Server `http://127.0.0.1:2718`, current notebook id `nb-d8bq8fpk8gw1gnhk`
+(re-check with `marimo pair list` — ids change on server restart).
+**HARD STOP: before encoder training (E2, `tools/plan2_cells/train_encoder.py`)
+ask the human — they run training themselves. Cell is prepared, not run.**
+Phases F2/G2 prepared, not run. Test untouched (STOP-GATE, G-TEST only).
 
 Server: `http://127.0.0.1:2718` — current notebook id is not stable across
 sessions; check with `marimo pair list`. Python 3.15, `.venv`,
@@ -56,7 +62,51 @@ RTX 5070 (sm_120), torch 2.16.0+cu132.
       (`dataset/`, `Seminar_*.ipynb`, assignment PDF excluded via
       `.gitignore`)
 
-## plan_part1 work (in progress, val-only, STOP-GATE before test)
+## plan_part2 work (in progress)
+
+- [x] Harness repairs (N1/N3/N6): `build_units` filters split/date
+      (REVIEW_TRAIN_END=2021-08-06, seeded ≤8 reviews); iALS `reg_scaled`
+      implemented; `build_value_matrix` (pct/logdur confidence sources);
+      `evaluate_recos(return_per_user=True)`, `paired_bootstrap`,
+      `slice_metrics`; `RunLog.finish(per_user=...)` -> per_user.parquet.
+- [x] `src/baselines.py` (TF-IDF, BM25, genre-profile, random),
+      `src/itemlevel.py` (universe/folds/LIFT/COS/PPMI-SVD),
+      `src/pairs.py`, `src/encoder.py` (rung-1 projector + symmetric InfoNCE).
+- [x] Tests: 9/9 green (added test_reviews_not_after_boundary,
+      test_ials_confidence_uses_watched_pct, bootstrap, per-user).
+- [x] `plan_part2.py` scaffolded on 2718 (setup, data built; experiment
+      cells in `tools/plan2_cells/`; drivers take MARIMO_NOTEBOOK /
+      PLAN_CELLS_DIR env vars). encode_units rewritten: one flattened chunk
+      pass, length-sorted large batches with OOM backoff.
+- [x] A2 grids done (val, K=10). Best: Popular decay tau=1 **0.2049**;
+      ItemKNN n1000/a0.4/s10 **0.2002**; EASE lam=200k **0.1969**;
+      iALS binary f256/a40/r100/i20/reg_scaled **0.1744-0.1755**;
+      BM25 meta **0.0649**; TF-IDF meta **0.0630**; reviews HURT content
+      (TF-IDF+rev 0.027, BM25+rev 0.034); genre 0.0058; random 0.0006.
+      iALS: pct/logdur confidence consistently worse than binary at
+      matched f/reg (pct f64 a20 0.108 vs binary f256 0.175); reg_scaled
+      helps binary. Full grid t6-t19 NOT run (only t0-t5 + 5 targeted);
+      enough to conclude: iALS < KNN/EASE/Popular on this data.
+- [x] a2_cold done: cold pool genre 0.1532 >> text_mean 0.0870 > random 0.0644.
+- [x] B2 done: tau_cf / tau_user do NOT beat plain KNN (knn_tau30 0.1985
+      vs 0.2002); blends written (b2_blend_knn_pop_beta*). PopularBlend
+      fixed (.toarray + vectorized z-score).
+- [x] C2 done: 5 PPMI-SVD folds in runs/val/c2_ppmi_fold*_seed0.
+      labels_for_fold sparse-only (no densify); _R_cf zeroing via CSC
+      indptr data masking (CSR/CSC _setitem OOMs).
+- [ ] D2 H1 RUNNING (nWHF, GPU SVD 15963^2 per fold; ppmi_svd now
+      assembles dense on GPU from COO). Then STOP before E2 training.
+      Do NOT re-run setup/data (graph cascade re-runs dependents,
+      incl. E2/F2). Driver: no timeout, marker = '#' comment substring,
+      poll breaks on exception/marimo-error too.
+- [ ] F2 reranker needs `uv add catboost` (not installed).
+- Note: `run_existing_cells._run` has NO timeout (was 1800s, killed
+  iALS grid). Monitor via `runs/val/` mtimes + GPU, never kill a
+  progressing cell. `gc.collect()` + `torch.cuda.empty_cache()` at
+  phase-cell tops. Kernel does not reload `src/` — restart server or
+  `importlib.reload` after framework edits.
+
+## plan_part1 work (done, val-only, STOP-GATE before test)
 
 Second notebook `plan_part1.py` (same server 2718, id `nb-9gbqnbdfj6c54q2y`);
 framework in `src/` (`data`, `metrics`, `models`, `text`, `runlog`);

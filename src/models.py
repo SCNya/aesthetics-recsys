@@ -115,21 +115,32 @@ class ItemKNN:
 
 
 # ---------------------------------------------------------------- iALS
-def _als_update(R_csr, other, alpha, reg, device, chunk=4096, edge_chunk=None):
+def _als_update(R_csr, other, alpha, reg, device, chunk=4096, edge_chunk=None,
+                reg_scaled=False):
     # Edge batch tensor is (n_edges, f, f): cap its memory at ~200 MB.
     if edge_chunk is None:
         edge_chunk = max(1024, min(100_000, int(2e8 // max(other.shape[1], 1) ** 2)))
     """Half-step. Confidence c lives in R_csr.data (c = 1 + alpha*f).
     A uses (c-1) * q q^T, b uses c * q. Transposing R_csr permutes .data
-    correctly, so the item half-step needs no separate confidence array."""
+    correctly, so the item half-step needs no separate confidence array.
+    reg_scaled: per-row reg * nnz_row / mean_nnz (dense rows regularised more)."""
     n_rows, f = R_csr.shape[0], other.shape[1]
     out = torch.zeros(n_rows, f, device=device, dtype=torch.float32)
-    base = other.T @ other + reg * torch.eye(f, device=device, dtype=torch.float32)
+    eye = torch.eye(f, device=device, dtype=torch.float32)
+    base = other.T @ other + reg * eye
     indptr, indices = R_csr.indptr, R_csr.indices
+    if reg_scaled:
+        _nnz = np.diff(indptr).astype(np.float32)
+        _mean = _nnz.mean() or 1.0
+        reg_vec = torch.tensor(reg * _nnz / _mean, device=device, dtype=torch.float32)
+    else:
+        reg_vec = None
     for start in range(0, n_rows, chunk):
         end = min(start + chunk, n_rows)
         n_c = end - start
         A = base.repeat(n_c, 1, 1)
+        if reg_vec is not None:
+            A += (reg_vec[start:end, None, None] - reg) * eye.unsqueeze(0)
         b = torch.zeros(n_c, f, device=device, dtype=torch.float32)
         owners = np.repeat(np.arange(n_c), np.diff(indptr[start:end + 1]))
         idx = indices[indptr[start]:indptr[end]]
@@ -162,8 +173,8 @@ def fit_ials(R_csr, factors=64, alpha=10.0, reg=0.1, iterations=12,
     Q = torch.randn(R_bin.shape[1], factors, device=device, dtype=torch.float32) / np.sqrt(factors)
     P = torch.zeros(R_bin.shape[0], factors, device=device, dtype=torch.float32)
     for it in range(iterations):
-        P = _als_update(R_bin, Q, alpha, reg, device)
-        Q = _als_update(R_bin_T, P, alpha, reg, device)
+        P = _als_update(R_bin, Q, alpha, reg, device, reg_scaled=reg_scaled)
+        Q = _als_update(R_bin_T, P, alpha, reg, device, reg_scaled=reg_scaled)
         print(f"iALS iter {it + 1}/{iterations}", flush=True)
     return P, Q
 
@@ -203,6 +214,33 @@ class EASER:
         return recommend_from_scores(
             lambda s, e: np.asarray(R_eval[s:e] @ self.B_, dtype=np.float32),
             eval_users, viewed_csr, item_ids, k=k)
+
+
+# ---------------------------------------------------------------- Blend
+class PopularBlend:
+    """score = z(cf_score) + beta * z(pop_decay) over the CF model's top-N
+    candidates per user (B2.3). Supports ItemKNN and EASER (both score via
+    R_eval @ sim)."""
+
+    def __init__(self, cf_model, pop_scores, beta=0.5, top_n=200):
+        self.cf, self.pop, self.beta, self.top_n = cf_model, np.asarray(pop_scores, dtype=np.float32), beta, top_n
+
+    def recommend(self, eval_users, viewed_csr, item_ids, R_eval, k=K):
+        def score_fn(s, e):
+            _m = R_eval[s:e] @ (self.cf.sim_.T if hasattr(self.cf, "sim_") else self.cf.B_)
+            _cf = _m.toarray() if hasattr(_m, "toarray") else np.asarray(_m, dtype=np.float32)
+            _cf = np.asarray(_cf, dtype=np.float32)
+            _out = np.full(_cf.shape, -np.inf, dtype=np.float32)
+            _n = min(self.top_n, _cf.shape[1])
+            _top = np.argpartition(-_cf, _n - 1, axis=1)[:, :_n]
+            _rows = np.arange(_cf.shape[0])[:, None]
+            _cf_top = _cf[_rows, _top]
+            _pop_top = self.pop[_top]
+            _z_cf = (_cf_top - _cf_top.mean(axis=1, keepdims=True)) / (_cf_top.std(axis=1, keepdims=True) + 1e-9)
+            _z_pop = (_pop_top - _pop_top.mean(axis=1, keepdims=True)) / (_pop_top.std(axis=1, keepdims=True) + 1e-9)
+            _out[_rows, _top] = _z_cf + self.beta * _z_pop
+            return _out
+        return recommend_from_scores(score_fn, eval_users, viewed_csr, item_ids, k=k)
 
 
 # ---------------------------------------------------------------- Content

@@ -75,3 +75,55 @@ def test_ease_diagonal_zero():
     R = sparse.csr_matrix((rng.random((30, 20)) > 0.6).astype(np.float32))
     m = models.EASER(lam=1000.0, device="cpu").fit(R)
     np.testing.assert_array_equal(np.diag(m.B_), np.zeros(20))
+
+
+# --- plan_part2 N1/N3/N6 -------------------------------------------------
+
+def test_reviews_not_after_boundary():
+    """build_units must drop reviews with split != train or date >= boundary."""
+    items = pd.DataFrame({"item_id": [1], "title": ["Film"], "genres": ["drama"],
+                          "description": ["x"], "keywords": ["y"]})
+    texts = pd.DataFrame({
+        "kion_item_id": [1, 1, 1],
+        "sentiment": ["POSITIVE"] * 3,
+        "split": ["train", "val", "train"],
+        "date": ["2021-07-01", "2021-07-01", "2021-08-10"],  # last is >= 2021-08-06
+        "text_masked": ["good film review text here"] * 3,
+    })
+    units = text.build_units(items, texts, max_reviews=8, seed=0)
+    reviews = [t for f, t in units[1] if f == "review"]
+    assert len(reviews) == 1  # only the train, in-boundary review survives
+
+
+def test_ials_confidence_uses_watched_pct():
+    """pct confidence must differ from binary confidence (N1 bug guard)."""
+    from scipy import sparse
+    rng = np.random.default_rng(7)
+    R_bin = sparse.csr_matrix((rng.random((6, 5)) > 0.5).astype(np.float32))
+    pct_vals = rng.uniform(10, 100, size=R_bin.nnz).astype(np.float32)
+    R_pct = R_bin.copy(); R_pct.data = pct_vals
+    _, Q_bin = models.fit_ials(R_bin, factors=4, alpha=10.0, reg=0.1, iterations=2,
+                               confidence="binary", seed=0, device="cpu")
+    _, Q_pct = models.fit_ials(R_pct, factors=4, alpha=10.0, reg=0.1, iterations=2,
+                               confidence="pct", seed=0, device="cpu")
+    assert not np.allclose(Q_bin.numpy(), Q_pct.numpy(), atol=1e-5)
+
+
+def test_bootstrap_ci_covers_known_difference():
+    """Synthetic paired frames: a uniformly better by 0.1 -> CI excludes 0."""
+    from src import metrics
+    rng = np.random.default_rng(0)
+    base = rng.uniform(0, 0.5, 200)
+    a = pd.DataFrame({"user_id": np.arange(200), "Recall@K": base + 0.1})
+    b = pd.DataFrame({"user_id": np.arange(200), "Recall@K": base})
+    diff, lo, hi = metrics.paired_bootstrap(a, b, n=200, seed=1)
+    assert lo >= 0.05 and hi >= diff and abs(diff - 0.1) < 1e-9
+
+
+def test_evaluate_recos_return_per_user():
+    from src import metrics
+    reco = pd.DataFrame({"user_id": [1, 1, 2], "item_id": [10, 11, 10], "rank": [1, 2, 1]})
+    gt = pd.DataFrame({"user_id": [1, 2], "item_id": [10, 20]})
+    m, pu = metrics.evaluate_recos(reco, gt, K=10, catalog_size=30, return_per_user=True)
+    assert len(pu) == 2 and "Recall@K" in pu.columns
+    assert abs(m["Recall@K"] - 0.5) < 1e-9

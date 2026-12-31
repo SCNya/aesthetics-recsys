@@ -9,7 +9,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-NOTEBOOK = "nb-aegez28c5q9e6v2t"
+import os
+NOTEBOOK = os.environ.get("MARIMO_NOTEBOOK", "nb-aegez28c5q9e6v2t")
+CELLS_DIR = os.environ.get("PLAN_CELLS_DIR", "tools/plan_cells")
 MARIMO = "C:\\Users\\Lux\\Desktop\\Arch Aesthetics recsys\\.venv\\Scripts\\marimo.exe"
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -38,7 +40,7 @@ def _delete_existing(marker: str):
 
 def main():
     name, *flags = sys.argv[1:]
-    src = (ROOT / "tools" / "plan_cells" / f"{name}.py").read_text(encoding="utf-8")
+    src = (ROOT / CELLS_DIR / f"{name}.py").read_text(encoding="utf-8")
     _first_line = next(_l.strip() for _l in src.splitlines() if _l.strip())
     _delete_existing(_first_line)
     if "--no-run" in flags:

@@ -14,6 +14,9 @@ from scipy import sparse
 MIN_DUR = 300
 K = 10
 CHUNK = 2000
+# Review train boundary from dataset/split_config.json (train = date < val_start).
+# Reviews on/after this date must never reach val/test runs (N3).
+REVIEW_TRAIN_END = pd.Timestamp("2021-08-06")
 
 
 def load_interactions(root="dataset"):
@@ -92,3 +95,46 @@ def build_matrices(train_df, user_ids, item_ids, weighted=True):
 def popularity_by_item(train_df, item_ids):
     counts = train_df["item_id"].value_counts()
     return np.array([counts.get(int(i), 0) for i in item_ids], dtype=np.float32)
+
+
+def build_value_matrix(train_df, user_ids, item_ids, kind):
+    """Sparse matrix whose .data holds watched_pct ('pct') or total_dur ('logdur').
+
+    Used as the confidence source for iALS (N1): fitting pct-confidence on a
+    binary matrix is a no-op (f = 1/100 everywhere).
+    """
+    u_pos = np.searchsorted(user_ids, train_df["user_id"].to_numpy())
+    i_pos = np.searchsorted(item_ids, train_df["item_id"].to_numpy())
+    if kind == "pct":
+        data = train_df["watched_pct"].fillna(0).to_numpy().astype(np.float32)
+    elif kind == "logdur":
+        data = train_df["total_dur"].fillna(0).to_numpy().astype(np.float32)
+    else:
+        raise ValueError(kind)
+    return sparse.csr_matrix((data, (u_pos, i_pos)), shape=(len(user_ids), len(item_ids)))
+
+
+def time_weighted_matrix(train_df, user_ids, item_ids, tau_cf, use_pct=False,
+                         t_ref=None):
+    """w = exp(-(T_ref - t)/tau_cf) * (watched_pct/100 if use_pct).
+
+    Binary structure preserved; values carry the recency weight (B2.1).
+    """
+    if t_ref is None:
+        t_ref = train_df["last_watch_dt"].max()
+    age_days = (t_ref - train_df["last_watch_dt"]).dt.total_seconds().to_numpy() / 86400.0
+    w = np.exp(-age_days / float(tau_cf)).astype(np.float32)
+    if use_pct:
+        w = w * (train_df["watched_pct"].fillna(0).to_numpy() / 100.0).astype(np.float32)
+    u_pos = np.searchsorted(user_ids, train_df["user_id"].to_numpy())
+    i_pos = np.searchsorted(item_ids, train_df["item_id"].to_numpy())
+    return sparse.csr_matrix((w, (u_pos, i_pos)), shape=(len(user_ids), len(item_ids)))
+
+
+def item_age(train_df, item_ids, t_ref=None):
+    """days_since_first_positive_view per item (B2.4); NaN for unseen items."""
+    if t_ref is None:
+        t_ref = train_df["last_watch_dt"].max()
+    first = train_df.groupby("item_id")["last_watch_dt"].min()
+    return np.array([(t_ref - first[i]).days if i in first.index else np.nan
+                     for i in item_ids], dtype=np.float32)

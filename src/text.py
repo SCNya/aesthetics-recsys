@@ -13,21 +13,28 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 
 def _clean(s):
     return " ".join(str(s).split()) if s is not None and str(s) != "nan" else ""
 
 
-def build_units(items, texts, informativeness="none", max_reviews=5):
+def build_units(items, texts, informativeness="none", max_reviews=8, seed=42,
+                review_train_end=None):
     """Return {item_id: [(field, text), ...]}.
 
-    Reviews: POSITIVE only (the whole texts_sample is POSITIVE — verified),
-    text_masked, freshest first. informativeness='strict': drop units with
-    <100 chars or <20 unique alphabetic tokens. On this corpus reviews are
-    long/rich (median 2046 chars, 171 unique tokens), so 'strict' is a
-    near no-op; the corpus-defect fix is token-chunking in encode_units.
+    Reviews: POSITIVE only, and only the review-train side: rows with
+    `split != 'train'` (when the column exists) or `date >= review_train_end`
+    are dropped (N3 — texts_sample currently contains only train rows, so
+    this is a guard, logged). Up to `max_reviews` reviews per item, chosen
+    by a seeded deterministic sample (not 'freshest first').
+    informativeness='strict': drop units with <100 chars or <20 unique
+    alphabetic tokens — a near no-op on this corpus (median review 2046
+    chars, 171 unique tokens); kept for parity, not recommended.
     """
+    from src.data import REVIEW_TRAIN_END
+    review_train_end = review_train_end or REVIEW_TRAIN_END
     units = {}
     for _, row in items.iterrows():
         doc = ". ".join(x for x in [_clean(row.get("title")), _clean(row.get("genres")),
@@ -36,11 +43,17 @@ def build_units(items, texts, informativeness="none", max_reviews=5):
         units[int(row["item_id"])] = [("metadata", doc)] if doc else []
 
     rev = texts[texts["sentiment"] == "POSITIVE"].copy()
-    rev["_date"] = rev["date"].astype(str)
-    rev = rev.sort_values("_date", ascending=False)
+    _n_before = len(rev)
+    if "split" in rev.columns:
+        rev = rev[rev["split"] == "train"]
+    if "date" in rev.columns:
+        rev = rev[pd.to_datetime(rev["date"], errors="coerce") < review_train_end]
+    print(f"build_units: dropped {_n_before - len(rev)} review rows after train boundary")
     col = "text_masked" if "text_masked" in rev.columns else "text"
+    _rng = np.random.default_rng(seed)
     for item_id, group in rev.groupby("kion_item_id"):
-        for _, r in group.head(max_reviews).iterrows():
+        _picked = group.sample(n=min(max_reviews, len(group)), random_state=int(_rng.integers(1 << 31)))
+        for _, r in _picked.iterrows():
             t = _clean(r.get(col))
             if not t:
                 continue
@@ -88,39 +101,68 @@ def encode_units(units, item_ids, model_name, cache_dir, device="cuda",
             np.asarray(item_ids).tobytes()).hexdigest()[:16]
         return emb, {**meta, "from_cache": True}
 
+    import time as _time
+    _t0 = _time.time()
     model = SentenceTransformer(model_name, device=device, local_files_only=True,
                                 trust_remote_code=False)
     model.max_seq_length = max_len
-    # Split long units into max_len token chunks (no truncation, no dropped
-    # reviews): a unit becomes several chunk texts, pooled with the rest.
-    def _chunks(text):
-        _ids = model.tokenizer(prefix + text, add_special_tokens=False)["input_ids"]
-        _span = max(max_len - 2, 8)
-        if len(_ids) <= _span:
-            return [text]
-        return [model.tokenizer.decode(_ids[_s:_s + _span], skip_special_tokens=True)
-                for _s in range(0, len(_ids), _span)]
+    # Flatten every unit of every item into one chunk list, tokenising once.
+    _span = max(max_len - 2, 8)
+    _texts, _owner = [], []
+    for _p, _item_id in enumerate(item_ids):
+        for _f, _t in units.get(int(_item_id), []):
+            _ids = model.tokenizer(prefix + _t, add_special_tokens=False)["input_ids"]
+            if len(_ids) <= _span:
+                _texts.append(prefix + _t); _owner.append(_p)
+            else:
+                for _s in range(0, len(_ids), _span):
+                    _texts.append(prefix + model.tokenizer.decode(
+                        _ids[_s:_s + _span], skip_special_tokens=True))
+                    _owner.append(_p)
     _n_units = sum(len(v) for v in units.values())
-    _n_chunks = sum(len(_chunks(t)) for _v in units.values() for _, t in _v)
     report = {"model": model_name, "max_len": max_len, "prefix": prefix,
               "pooling": pooling, "chunked": True,
-              "chunk_rate": float(1 - _n_units / max(_n_chunks, 1)),
-              "n_items": len(item_ids), "n_units": _n_units, "n_chunks": _n_chunks,
+              "chunk_rate": float(1 - _n_units / max(len(_texts), 1)),
+              "n_items": len(item_ids), "n_units": _n_units, "n_chunks": len(_texts),
               "units_hash": units_hash(units), "from_cache": False}
-
-    out = np.zeros((len(item_ids), model.get_sentence_embedding_dimension()),
-                   dtype=np.float32)
-    pos = {int(i): p for p, i in enumerate(item_ids)}
-    for item_id in item_ids:
-        us = units.get(int(item_id), [])
-        if not us:
-            continue
-        _texts = [prefix + _c for _, _t in us for _c in _chunks(_t)]
-        vecs = model.encode(_texts, batch_size=batch_size,
-                            normalize_embeddings=True, show_progress_bar=False,
-                            convert_to_numpy=True)
-        out[pos[int(item_id)]] = vecs.mean(axis=0)
+    # Sort by length so batches are homogeneous; encode in large batches,
+    # halving the batch on OOM (N7).
+    _order = np.argsort([len(t) for t in _texts], kind="stable")
+    _sorted_texts = [_texts[_i] for _i in _order]
+    _sorted_owner = np.asarray(_owner, dtype=np.int64)[_order]
+    _dim = model.get_sentence_embedding_dimension()
+    _sums = np.zeros((len(item_ids), _dim), dtype=np.float32)
+    _cnts = np.zeros(len(item_ids), dtype=np.float32)
+    _bs = max(batch_size, 256)
+    for _start in range(0, len(_sorted_texts), _bs):
+        _chunk = _sorted_texts[_start:_start + _bs]
+        while True:
+            try:
+                _vecs = model.encode(_chunk, batch_size=len(_chunk),
+                                     normalize_embeddings=True, show_progress_bar=False,
+                                     convert_to_numpy=True)
+                break
+            except RuntimeError as _e:  # OOM: halve and retry this chunk
+                if "out of memory" not in str(_e).lower() or len(_chunk) <= 8:
+                    raise
+                torch.cuda.empty_cache()
+                _bs = max(len(_chunk) // 2, 8)
+                _mid = len(_chunk) // 2
+                _vecs = np.concatenate([
+                    model.encode(_chunk[:_mid], batch_size=_mid, normalize_embeddings=True,
+                                 show_progress_bar=False, convert_to_numpy=True),
+                    model.encode(_chunk[_mid:], batch_size=len(_chunk) - _mid,
+                                 normalize_embeddings=True, show_progress_bar=False,
+                                 convert_to_numpy=True)], axis=0)
+                break
+        _own = _sorted_owner[_start:_start + len(_chunk)]
+        np.add.at(_sums, _own, _vecs)
+        np.add.at(_cnts, _own, 1.0)
+    out = _sums / np.maximum(_cnts[:, None], 1.0)
     out /= np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-9)
+    report["wall_s"] = round(_time.time() - _t0, 1)
+    report["peak_gpu_gb"] = (round(torch.cuda.max_memory_allocated() / 1e9, 3)
+                             if torch.cuda.is_available() else None)
     np.save(npy, out)
     meta = {**report, "item_ids_hash": hashlib.sha256(
         np.asarray(item_ids).tobytes()).hexdigest()[:16]}

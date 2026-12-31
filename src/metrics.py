@@ -5,8 +5,14 @@ import numpy as np
 import pandas as pd
 
 
-def evaluate_recos(reco, gt_df, K=10, catalog_size=None, popularity=None):
-    """Recall@K, MAP@K, NDCG@K, Coverage@K, Novelty@K (vectorized)."""
+def evaluate_recos(reco, gt_df, K=10, catalog_size=None, popularity=None,
+                   return_per_user=False):
+    """Recall@K, MAP@K, NDCG@K, Coverage@K, Novelty@K (vectorized).
+
+    With return_per_user=True returns (metrics, per_user_df) where
+    per_user_df has one row per evaluated user (Recall@K, MAP@K, NDCG@K,
+    gt_n, hits_sum) for paired bootstrap CIs and slices (N6).
+    """
     reco = reco[reco["rank"] <= K]
     gt_sizes = gt_df.groupby("user_id")["item_id"].size().rename("gt_n")
     merged = reco.merge(
@@ -33,7 +39,7 @@ def evaluate_recos(reco, gt_df, K=10, catalog_size=None, popularity=None):
             lambda i: 1.0 / np.log2(2.0 + popularity.get(int(i), 0))).mean())
     else:
         novelty = np.nan
-    return {
+    metrics = {
         "Recall@K": float(per_user["Recall@K"].mean()),
         "MAP@K": float(per_user["MAP@K"].mean()),
         "NDCG@K": float(per_user["NDCG@K"].mean()),
@@ -41,6 +47,46 @@ def evaluate_recos(reco, gt_df, K=10, catalog_size=None, popularity=None):
         "Novelty@K": novelty,
         "n_users": len(per_user),
     }
+    if return_per_user:
+        return metrics, per_user.reset_index().rename(columns={"index": "user_id"})
+    return metrics
+
+
+def paired_bootstrap(a, b, metric="Recall@K", n=1000, seed=42):
+    """95% CI for mean(a) - mean(b) over paired users (per-user frames).
+
+    a and b must be per-user frames from evaluate_recos(return_per_user=True),
+    indexed/aligned on user_id. Returns (diff, lo, hi).
+    """
+    _a = a.set_index("user_id")[metric]
+    _b = b.set_index("user_id")[metric]
+    _idx = _a.index.intersection(_b.index)
+    x = _a.loc[_idx].to_numpy(dtype=float)
+    y = _b.loc[_idx].to_numpy(dtype=float)
+    _rng = np.random.default_rng(seed)
+    _idx_boot = _rng.integers(0, len(x), size=(n, len(x)))
+    diffs = (x[_idx_boot] - y[_idx_boot]).mean(axis=1)
+    return float((x - y).mean()), float(np.percentile(diffs, 2.5)), float(np.percentile(diffs, 97.5))
+
+
+def slice_metrics(per_user, slices):
+    """Group per-user metrics by named slice columns present in the frame.
+
+    `slices` maps column -> list of (label, predicate). Returns a DataFrame
+    with n_users and mean Recall/MAP/NDCG per slice.
+    """
+    rows = []
+    for col, groups in slices.items():
+        if col not in per_user.columns:
+            continue
+        for label, pred in groups:
+            _sub = per_user[pred(per_user[col])]
+            if len(_sub):
+                rows.append({"slice": col, "group": label, "n_users": len(_sub),
+                             "Recall@K": float(_sub["Recall@K"].mean()),
+                             "MAP@K": float(_sub["MAP@K"].mean()),
+                             "NDCG@K": float(_sub["NDCG@K"].mean())})
+    return pd.DataFrame(rows)
 
 
 def hubness_skew(reco, K=10):

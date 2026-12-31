@@ -26,7 +26,9 @@ class RunLog:
         (self.dir / "config.yaml").write_text(
             json.dumps(config, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
 
-    def finish(self, metrics, extra=None):
+    def finish(self, metrics, extra=None, per_user=None):
+        if per_user is not None:
+            per_user.to_parquet(self.dir / "per_user.parquet", index=False)
         wall = time.time() - self.t0
         peak = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else None
         (self.dir / "metrics.json").write_text(
